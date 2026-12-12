@@ -1,0 +1,383 @@
+// =====================================================
+//  3er PARCIAL: CONTROL DE TORQUE CALCULADO POR LA CORRIENTE
+//  ESP32 + L298N + ACS712      τ = Kt · I
+// =====================================================
+
+// --- Pines ---
+const int ENA = 25;          // PWM (L298N)
+const int IN1 = 26;          // Dirección 1 (L298N)
+const int IN2 = 27;          // Dirección 2 (L298N)
+const int pinCorriente = 35; // Salida del ACS712 (a través del divisor de voltaje)
+
+// --- Sensor ACS712 ---
+// Sensibilidad según tu modelo: 5A = 185 mV/A, 20A = 100 mV/A, 30A = 66 mV/A
+const float SENSIBILIDAD_MV_A = 185.0;
+const float FACTOR_DIVISOR = 1.5;   // Divisor 10k + 20k
+float offsetMV = 2500;              // Voltaje con 0 A (se calibra al inicio)
+const int MUESTRAS_I = 250;         // Muestras promediadas por lectura (~20 ms)
+
+// --- Motor ---
+// Constante de torque en N·m/A. VALOR PROVISIONAL: cámbialo con tu cálculo
+// (comando KT<valor> mientras pruebas, o edita esta línea).
+float Kt = 0.05;
+const float I_LIMITE_OBJ = 1.5;     // Corriente objetivo máxima permitida (A)
+const float I_CORTE = 2.5;          // Corte de seguridad por sobrecorriente (A)
+
+// --- Control PI de corriente (ajustables, también por Serial: KP<v>, KI<v>) ---
+float Kp = 30.0;                    // PWM por cada A de error
+float Ki = 200.0;                   // PWM por cada A de error acumulado en 1 s
+const unsigned long CONTROL_MS = 40;
+
+// --- Modos ---
+const int MODO_PWM    = 0;   // PWM fijo (medición y calibración)
+const int MODO_TORQUE = 1;   // Control de torque
+int modo = MODO_PWM;
+
+// --- Variables ---
+int pwmManual = 0;
+float tauObj = 0;            // Torque objetivo (N·m)
+float integral = 0;
+float iFilt = 0;             // Corriente filtrada (A, con signo)
+unsigned long lastTick = 0;
+int cuentaSobre = 0;
+
+// --- Calibración experimental de Kt (comando CAL) ---
+bool calActiva = false;
+unsigned long calInicio = 0;
+float calSuma = 0;
+int calN = 0;
+float calMasaKg = 0;
+float calRadioM = 0;
+
+// Envía una variable en formato Teleplot:  >nombre:tiempo:valor
+void teleplot(const char* nombre, unsigned long ts, float valor, int dec) {
+  Serial.print('>');
+  Serial.print(nombre);
+  Serial.print(':');
+  Serial.print(ts);
+  Serial.print(':');
+  Serial.println(valor, dec);
+}
+
+// -----------------------------------------------------
+//  Motor
+// -----------------------------------------------------
+void detenerMotor() {
+  analogWrite(ENA, 0);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+}
+
+void direccionAdelante() {
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+}
+
+// -----------------------------------------------------
+//  Sensor de corriente ACS712
+// -----------------------------------------------------
+// Promedio de varias muestras en mV, ya corregido por el divisor de voltaje
+float leerMilivoltsSensor(int muestras) {
+  float suma = 0;
+  for (int i = 0; i < muestras; i++) {
+    suma += analogReadMilliVolts(pinCorriente);
+    delayMicroseconds(40);
+  }
+  return (suma / muestras) * FACTOR_DIVISOR;
+}
+
+// Corriente en amperes (con signo): (mV - offset) / sensibilidad
+float leerCorrienteA() {
+  return (leerMilivoltsSensor(MUESTRAS_I) - offsetMV) / SENSIBILIDAD_MV_A;
+}
+
+// Lectura en reposo: define el punto de 0 A. El motor debe estar detenido.
+void calibrarOffsetCorriente() {
+  Serial.println("Calibrando sensor de corriente (motor detenido)...");
+  detenerMotor();
+  delay(500);
+  offsetMV = leerMilivoltsSensor(1000);
+  iFilt = 0;
+  Serial.print("Offset ACS712: ");
+  Serial.print(offsetMV);
+  Serial.println(" mV (deberia estar cerca de 2500)");
+}
+
+// -----------------------------------------------------
+//  Comandos por Serial
+// -----------------------------------------------------
+void mostrarAyuda() {
+  Serial.println("=========== COMANDOS ===========");
+  Serial.println("W<pwm>      PWM fijo 0-255 (medicion).        Ej: W120");
+  Serial.println("T<Nm>       Torque objetivo en N*m (control). Ej: T0.05");
+  Serial.println("I<A>        Corriente objetivo en A (control). Ej: I0.4");
+  Serial.println("KT<valor>   Cambiar Kt (N*m/A).               Ej: KT0.045");
+  Serial.println("KP<valor>   Cambiar Kp del PI.                Ej: KP30");
+  Serial.println("KI<valor>   Cambiar Ki del PI.                Ej: KI200");
+  Serial.println("CAL <g> <cm> Calcular Kt con masa (g) y radio (cm). Ej: CAL 200 5");
+  Serial.println("C           Recalibrar offset del sensor (detiene el motor)");
+  Serial.println("S           Detener motor");
+  Serial.println("H           Mostrar esta ayuda");
+  Serial.println("================================");
+}
+
+// Verifica que el texto sea un número positivo (dígitos y un punto decimal)
+bool esNumeroValido(const String& s) {
+  if (s.length() == 0 || s == ".") return false;
+  int puntos = 0;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    if (s[i] == '.') {
+      puntos++;
+      if (puntos > 1) return false;
+    } else if (!isDigit(s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void procesarComando(String e) {
+  e.trim();
+  e.toUpperCase();
+  if (e.length() == 0) return;
+
+  // Comandos sin argumento
+  if (e == "S") {
+    modo = MODO_PWM;
+    pwmManual = 0;
+    tauObj = 0;
+    integral = 0;
+    detenerMotor();
+    Serial.println("[INFO] Motor DETENIDO");
+    return;
+  }
+  if (e == "H" || e == "?") {
+    mostrarAyuda();
+    return;
+  }
+  if (e == "C") {
+    modo = MODO_PWM;
+    pwmManual = 0;
+    integral = 0;
+    calibrarOffsetCorriente();
+    return;
+  }
+
+  // CAL <masa_g> <radio_cm>: mide la corriente 2 s y calcula Kt = m*g*r / I
+  if (e.startsWith("CAL")) {
+    float masaG = 0, radioCm = 0;
+    if (sscanf(e.c_str() + 3, "%f %f", &masaG, &radioCm) == 2 && masaG > 0 && radioCm > 0) {
+      calMasaKg = masaG / 1000.0;
+      calRadioM = radioCm / 100.0;
+      calSuma = 0;
+      calN = 0;
+      calInicio = millis();
+      calActiva = true;
+      Serial.println("[INFO] Midiendo corriente durante 2 s. Mantén el brazo sostenido por el motor...");
+    } else {
+      Serial.println("[INFO] Uso: CAL <masa en gramos> <radio en cm>. Ej: CAL 200 5");
+    }
+    return;
+  }
+
+  // Comandos con argumento numérico
+  String arg;
+  char c = e[0];
+
+  if (e.startsWith("KT")) {
+    arg = e.substring(2); arg.trim();
+    if (esNumeroValido(arg) && arg.toFloat() > 0) {
+      Kt = arg.toFloat();
+      Serial.print("[INFO] Kt = ");
+      Serial.print(Kt, 5);
+      Serial.println(" N*m/A");
+    } else Serial.println("[INFO] Valor no valido. Ej: KT0.045");
+    return;
+  }
+  if (e.startsWith("KP")) {
+    arg = e.substring(2); arg.trim();
+    if (esNumeroValido(arg)) {
+      Kp = arg.toFloat();
+      Serial.print("[INFO] Kp = ");
+      Serial.println(Kp);
+    } else Serial.println("[INFO] Valor no valido. Ej: KP30");
+    return;
+  }
+  if (e.startsWith("KI")) {
+    arg = e.substring(2); arg.trim();
+    if (esNumeroValido(arg)) {
+      Ki = arg.toFloat();
+      integral = 0;
+      Serial.print("[INFO] Ki = ");
+      Serial.println(Ki);
+    } else Serial.println("[INFO] Valor no valido. Ej: KI200");
+    return;
+  }
+
+  arg = e.substring(1);
+  arg.trim();
+
+  // W<pwm>: PWM fijo
+  if (c == 'W') {
+    if (esNumeroValido(arg)) {
+      pwmManual = constrain(arg.toInt(), 0, 255);
+      modo = MODO_PWM;
+      integral = 0;
+      Serial.print("[INFO] Modo PWM FIJO: ");
+      Serial.println(pwmManual);
+    } else Serial.println("[INFO] Valor no valido. Ej: W120");
+    return;
+  }
+
+  // T<Nm>: torque objetivo
+  if (c == 'T') {
+    if (esNumeroValido(arg)) {
+      tauObj = arg.toFloat();
+      if (modo != MODO_TORQUE) integral = 0;
+      modo = MODO_TORQUE;
+      Serial.print("[INFO] Modo TORQUE. Objetivo: ");
+      Serial.print(tauObj, 4);
+      Serial.print(" N*m -> corriente objetivo ");
+      Serial.print(constrain(tauObj / Kt, 0, I_LIMITE_OBJ), 3);
+      Serial.println(" A");
+    } else Serial.println("[INFO] Valor no valido. Ej: T0.05");
+    return;
+  }
+
+  // I<A>: corriente objetivo directa (equivale a un torque Kt*I)
+  if (c == 'I') {
+    if (esNumeroValido(arg)) {
+      tauObj = arg.toFloat() * Kt;
+      if (modo != MODO_TORQUE) integral = 0;
+      modo = MODO_TORQUE;
+      Serial.print("[INFO] Modo TORQUE. Corriente objetivo: ");
+      Serial.print(constrain(arg.toFloat(), 0, I_LIMITE_OBJ), 3);
+      Serial.println(" A");
+    } else Serial.println("[INFO] Valor no valido. Ej: I0.4");
+    return;
+  }
+
+  Serial.println("[INFO] Comando no valido. Escribe H para ver la ayuda.");
+}
+
+void leerSerial() {
+  if (Serial.available() > 0) {
+    String entrada = Serial.readStringUntil('\n');
+    procesarComando(entrada);
+  }
+}
+
+// -----------------------------------------------------
+//  SETUP y LOOP
+// -----------------------------------------------------
+void setup() {
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(pinCorriente, INPUT);
+
+  Serial.begin(115200);
+  Serial.setTimeout(20);
+  delay(500);
+
+  detenerMotor();
+  calibrarOffsetCorriente();   // Con el motor apagado
+
+  Serial.print("Kt actual: ");
+  Serial.print(Kt, 5);
+  Serial.println(" N*m/A (provisional: calculalo y ajustalo con KT)");
+  mostrarAyuda();
+
+  lastTick = millis();
+}
+
+void loop() {
+  leerSerial();
+
+  unsigned long ahora = millis();
+  if (ahora - lastTick < CONTROL_MS) {
+    delay(1);
+    return;
+  }
+  float dt = (ahora - lastTick) / 1000.0;
+  lastTick = ahora;
+
+  // 1. Medición: corriente promediada y filtrada, y torque estimado
+  float iMed = leerCorrienteA();
+  iFilt = 0.6 * iMed + 0.4 * iFilt;
+  float iAbs = fabs(iFilt);
+  float tauEst = Kt * iAbs;
+
+  // 2. Protección por sobrecorriente
+  if (iAbs > I_CORTE) cuentaSobre++;
+  else cuentaSobre = 0;
+
+  if (cuentaSobre >= 3) {
+    modo = MODO_PWM;
+    pwmManual = 0;
+    tauObj = 0;
+    integral = 0;
+    detenerMotor();
+    cuentaSobre = 0;
+    Serial.println("[INFO] SOBRECORRIENTE: motor detenido por seguridad.");
+    return;
+  }
+
+  // 3. Control
+  int pwmValue = 0;
+  float iObj = 0;
+
+  if (modo == MODO_PWM) {
+    pwmValue = pwmManual;
+    integral = 0;
+  } else {
+    // Corriente objetivo a partir del torque deseado: I = tau / Kt
+    iObj = constrain(tauObj / Kt, 0, I_LIMITE_OBJ);
+
+    if (iObj < 0.02) {
+      integral = 0;            // Torque objetivo ~0: motor apagado
+      pwmValue = 0;
+    } else {
+      float err = iObj - iAbs;
+      integral += err * dt;
+      integral = constrain(integral, 0, 255.0 / Ki);   // Anti-windup
+      float u = Kp * err + Ki * integral;
+      pwmValue = constrain((int)u, 0, 255);
+    }
+  }
+
+  direccionAdelante();
+  analogWrite(ENA, pwmValue);
+
+  // 4. Calibración experimental de Kt (promedia 2 s y calcula)
+  if (calActiva) {
+    calSuma += iAbs;
+    calN++;
+    if (ahora - calInicio >= 2000) {
+      calActiva = false;
+      float iProm = calSuma / calN;
+      if (iProm > 0.02) {
+        float torque = calMasaKg * 9.81 * calRadioM;   // tau = m * g * r
+        Kt = torque / iProm;
+        Serial.print("[INFO] Torque de la masa: ");
+        Serial.print(torque, 5);
+        Serial.print(" N*m | Corriente promedio: ");
+        Serial.print(iProm, 3);
+        Serial.print(" A | Kt = ");
+        Serial.print(Kt, 5);
+        Serial.println(" N*m/A (ya aplicado)");
+      } else {
+        Serial.println("[INFO] Corriente demasiado baja para calcular Kt. Revisa que el motor sostenga la masa.");
+      }
+    }
+  }
+
+  // 5. Impresión para Teleplot
+  teleplot("Corriente_A", ahora, iFilt, 3);
+  teleplot("Torque_Est_Nm", ahora, tauEst, 4);
+  teleplot("PWM", ahora, pwmValue, 0);
+  if (modo == MODO_TORQUE) {
+    teleplot("Corriente_Obj_A", ahora, iObj, 3);
+    teleplot("Torque_Obj_Nm", ahora, iObj * Kt, 4);
+  }
+}   
